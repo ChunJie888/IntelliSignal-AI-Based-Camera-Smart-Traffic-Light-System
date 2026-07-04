@@ -1,0 +1,920 @@
+#include <WiFi.h>
+#include <WebServer.h>
+#include <PubSubClient.h>
+#include <TM1637Display.h>
+
+// ================= WIFI SETUP =================
+const char* ssid = "wifi_username";
+const char* password = "wifi_password";
+
+// ================= MQTT SETUP =================
+// Put your Raspberry Pi IP here because Mosquitto / Node-RED runs on Raspberry Pi
+const char* mqtt_server = "raspberrypi ip address";
+const int mqtt_port = 1883;
+const char* mqtt_topic_vehicle = "intellisignal/vehicle/status";
+
+WiFiClient espClient;
+PubSubClient mqttClient(espClient);
+
+// ================= HTTP SERVER =================
+WebServer server(80);
+
+// ================= TRAFFIC LIGHT MODULE PINS =================
+// Side A
+#define A_RED     13
+#define A_YELLOW 14
+#define A_GREEN  27
+
+// Side B
+#define B_RED     26
+#define B_YELLOW 25
+#define B_GREEN  33
+
+// Side C
+#define C_RED     32
+#define C_YELLOW 23
+#define C_GREEN  22
+
+// Side D
+#define D_RED     21
+#define D_YELLOW 19
+#define D_GREEN  18
+
+// ================= TM1637 DISPLAY PINS =================
+// One shared CLK pin, four different DIO pins
+#define TM1637_CLK     16
+
+#define TM1637_DIO_A   17
+#define TM1637_DIO_B   4
+#define TM1637_DIO_C   5
+#define TM1637_DIO_D   15
+
+TM1637Display displayA(TM1637_CLK, TM1637_DIO_A);
+TM1637Display displayB(TM1637_CLK, TM1637_DIO_B);
+TM1637Display displayC(TM1637_CLK, TM1637_DIO_C);
+TM1637Display displayD(TM1637_CLK, TM1637_DIO_D);
+
+// ================= TIMING SETUP =================
+const int GREEN_TIME = 10;
+const int YELLOW_TIME = 2;
+const int ALL_RED_TIME = 1;
+
+const int RED_BLINK_TIME = 3;
+const int GREEN_BLINK_TIME = 3;
+
+// ================= SYSTEM FLAGS =================
+bool pedestrianRequest = false;
+bool pedestrianMode = false;
+bool pedestrianFinished = false;
+
+bool raspberryPiButtonPressed = false;
+
+// ESP32-CAM / Raspberry Pi person detection flag
+bool personDetectedByCam = false;
+
+int requestedCrossingTime = 0;
+int requestedPedestrianCount = 0;
+
+int currentCountdown = 0;
+String countdownTarget = "NONE";
+
+String systemState = "DEFAULT_RUNNING";
+
+char currentSide = 'A';
+
+String sideAStatus = "RED";
+String sideBStatus = "RED";
+String sideCStatus = "RED";
+String sideDStatus = "RED";
+
+// ================= NETWORK INFO =================
+void printNetworkInfo() {
+  Serial.println();
+  Serial.println("========== ESP32 NETWORK INFO ==========");
+  Serial.print("WiFi SSID: ");
+  Serial.println(ssid);
+
+  Serial.print("ESP32 Traffic Controller IP: ");
+  Serial.println(WiFi.localIP());
+
+  Serial.print("Gateway IP: ");
+  Serial.println(WiFi.gatewayIP());
+
+  Serial.print("Subnet Mask: ");
+  Serial.println(WiFi.subnetMask());
+
+  Serial.print("MAC Address: ");
+  Serial.println(WiFi.macAddress());
+
+  Serial.println();
+  Serial.print("Open status page: http://");
+  Serial.print(WiFi.localIP());
+  Serial.println("/status");
+  Serial.println("========================================");
+  Serial.println();
+}
+
+// ================= MQTT FUNCTIONS =================
+void reconnectMQTT() {
+  if (WiFi.status() != WL_CONNECTED) {
+    Serial.println("WiFi not connected. MQTT skipped.");
+    return;
+  }
+
+  if (mqttClient.connected()) {
+    return;
+  }
+
+  Serial.print("Connecting to MQTT...");
+
+  String clientId = "ESP32TrafficController-";
+  clientId += String((uint32_t)ESP.getEfuseMac(), HEX);
+
+  if (mqttClient.connect(clientId.c_str())) {
+    Serial.println("connected");
+  } else {
+    Serial.print("failed, rc=");
+    Serial.print(mqttClient.state());
+    Serial.println(" MQTT skipped for now.");
+  }
+}
+
+void publishVehicleStatus() {
+  if (WiFi.status() != WL_CONNECTED) {
+    return;
+  }
+
+  if (!mqttClient.connected()) {
+    reconnectMQTT();
+  }
+
+  if (!mqttClient.connected()) {
+    Serial.println("MQTT not connected. Publish skipped.");
+    return;
+  }
+
+  mqttClient.loop();
+
+  String payload = "{";
+  payload += "\"mode\":\"" + systemState + "\",";
+  payload += "\"currentSide\":\"" + String(currentSide) + "\",";
+  payload += "\"sideA\":\"" + sideAStatus + "\",";
+  payload += "\"sideB\":\"" + sideBStatus + "\",";
+  payload += "\"sideC\":\"" + sideCStatus + "\",";
+  payload += "\"sideD\":\"" + sideDStatus + "\",";
+  payload += "\"pedestrianRequest\":" + String(pedestrianRequest ? "true" : "false") + ",";
+  payload += "\"pedestrianMode\":" + String(pedestrianMode ? "true" : "false") + ",";
+  payload += "\"buttonPressed\":" + String(raspberryPiButtonPressed ? "true" : "false") + ",";
+  payload += "\"personDetected\":" + String(personDetectedByCam ? "true" : "false") + ",";
+  payload += "\"requestedTime\":" + String(requestedCrossingTime) + ",";
+  payload += "\"requestedCount\":" + String(requestedPedestrianCount) + ",";
+  payload += "\"countdown\":" + String(currentCountdown) + ",";
+  payload += "\"countdownTarget\":\"" + countdownTarget + "\"";
+  payload += "}";
+
+  bool sent = mqttClient.publish(mqtt_topic_vehicle, payload.c_str());
+
+  if (sent) {
+    Serial.print("MQTT sent to Node-RED: ");
+    Serial.println(payload);
+  } else {
+    Serial.println("MQTT publish failed.");
+    Serial.print("Payload length: ");
+    Serial.println(payload.length());
+    Serial.print("MQTT connected: ");
+    Serial.println(mqttClient.connected() ? "YES" : "NO");
+    Serial.print("MQTT state: ");
+    Serial.println(mqttClient.state());
+  }
+}
+
+// ================= TRAFFIC LIGHT FUNCTIONS =================
+void setupTrafficPins() {
+  int pins[] = {
+    A_RED, A_YELLOW, A_GREEN,
+    B_RED, B_YELLOW, B_GREEN,
+    C_RED, C_YELLOW, C_GREEN,
+    D_RED, D_YELLOW, D_GREEN
+  };
+
+  for (int i = 0; i < 12; i++) {
+    pinMode(pins[i], OUTPUT);
+    digitalWrite(pins[i], LOW);
+  }
+}
+
+void allLightsOff() {
+  digitalWrite(A_RED, LOW);
+  digitalWrite(A_YELLOW, LOW);
+  digitalWrite(A_GREEN, LOW);
+
+  digitalWrite(B_RED, LOW);
+  digitalWrite(B_YELLOW, LOW);
+  digitalWrite(B_GREEN, LOW);
+
+  digitalWrite(C_RED, LOW);
+  digitalWrite(C_YELLOW, LOW);
+  digitalWrite(C_GREEN, LOW);
+
+  digitalWrite(D_RED, LOW);
+  digitalWrite(D_YELLOW, LOW);
+  digitalWrite(D_GREEN, LOW);
+}
+
+void allVehicleRedNoPublish() {
+  allLightsOff();
+
+  digitalWrite(A_RED, HIGH);
+  digitalWrite(B_RED, HIGH);
+  digitalWrite(C_RED, HIGH);
+  digitalWrite(D_RED, HIGH);
+
+  sideAStatus = "RED";
+  sideBStatus = "RED";
+  sideCStatus = "RED";
+  sideDStatus = "RED";
+}
+
+void allVehicleRed() {
+  allVehicleRedNoPublish();
+  publishVehicleStatus();
+}
+
+void updateSideStatus(char side, String colour) {
+  if (side == 'A') sideAStatus = colour;
+  else if (side == 'B') sideBStatus = colour;
+  else if (side == 'C') sideCStatus = colour;
+  else if (side == 'D') sideDStatus = colour;
+}
+
+void setSideLight(char side, bool red, bool yellow, bool green) {
+  int redPin, yellowPin, greenPin;
+
+  if (side == 'A') {
+    redPin = A_RED;
+    yellowPin = A_YELLOW;
+    greenPin = A_GREEN;
+  } else if (side == 'B') {
+    redPin = B_RED;
+    yellowPin = B_YELLOW;
+    greenPin = B_GREEN;
+  } else if (side == 'C') {
+    redPin = C_RED;
+    yellowPin = C_YELLOW;
+    greenPin = C_GREEN;
+  } else {
+    redPin = D_RED;
+    yellowPin = D_YELLOW;
+    greenPin = D_GREEN;
+  }
+
+  digitalWrite(redPin, red ? HIGH : LOW);
+  digitalWrite(yellowPin, yellow ? HIGH : LOW);
+  digitalWrite(greenPin, green ? HIGH : LOW);
+
+  if (red) updateSideStatus(side, "RED");
+  else if (yellow) updateSideStatus(side, "YELLOW");
+  else if (green) updateSideStatus(side, "GREEN");
+  else updateSideStatus(side, "OFF");
+}
+
+void setAllOtherRed(char activeSide) {
+  if (activeSide != 'A') setSideLight('A', true, false, false);
+  if (activeSide != 'B') setSideLight('B', true, false, false);
+  if (activeSide != 'C') setSideLight('C', true, false, false);
+  if (activeSide != 'D') setSideLight('D', true, false, false);
+}
+
+// ================= DISPLAY FUNCTIONS =================
+void setupDisplays() {
+  displayA.setBrightness(7);
+  displayB.setBrightness(7);
+  displayC.setBrightness(7);
+  displayD.setBrightness(7);
+
+  displayA.clear();
+  displayB.clear();
+  displayC.clear();
+  displayD.clear();
+}
+
+void clearAllDisplays() {
+  displayA.clear();
+  displayB.clear();
+  displayC.clear();
+  displayD.clear();
+}
+
+void clearTrafficDisplaysOnly() {
+  displayA.clear();
+  displayB.clear();
+  displayC.clear();
+  displayD.clear();
+}
+
+void showNumberOnSide(char side, int value) {
+  if (value < 0) value = 0;
+  if (value > 99) value = 99;
+
+  if (side == 'A') displayA.showNumberDec(value, false, 2, 0);
+  else if (side == 'B') displayB.showNumberDec(value, false, 2, 0);
+  else if (side == 'C') displayC.showNumberDec(value, false, 2, 0);
+  else if (side == 'D') displayD.showNumberDec(value, false, 2, 0);
+}
+
+void showAllTrafficDisplays(int value) {
+  if (value < 0) value = 0;
+  if (value > 99) value = 99;
+
+  displayA.showNumberDec(value, false, 2, 0);
+  displayB.showNumberDec(value, false, 2, 0);
+  displayC.showNumberDec(value, false, 2, 0);
+  displayD.showNumberDec(value, false, 2, 0);
+}
+
+// ================= NETWORK SERVICE =================
+void serviceNetworkDuringDelay() {
+  server.handleClient();
+
+  if (!mqttClient.connected()) {
+    reconnectMQTT();
+  }
+
+  if (mqttClient.connected()) {
+    mqttClient.loop();
+  }
+}
+
+// Generic non-blocking-ish wait that keeps HTTP + MQTT alive.
+void waitWithNetworkService(unsigned long durationMs) {
+  unsigned long startTime = millis();
+
+  while (millis() - startTime < durationMs) {
+    serviceNetworkDuringDelay();
+    delay(10);
+  }
+}
+
+void waitOneSecondWithNetworkService() {
+  waitWithNetworkService(1000);
+}
+
+// ================= BUTTON HOLD FUNCTION =================
+void holdAllRedIfButtonPressed() {
+  while (raspberryPiButtonPressed) {
+    systemState = "ALL_RED_HOLD";
+    countdownTarget = "BUTTON_HOLD";
+    currentCountdown = 0;
+
+    allVehicleRedNoPublish();
+    clearTrafficDisplaysOnly();
+    publishVehicleStatus();
+
+    serviceNetworkDuringDelay();
+    delay(100);
+  }
+
+  systemState = "DEFAULT_RUNNING";
+  countdownTarget = "NONE";
+  publishVehicleStatus();
+}
+
+// ================= COUNTDOWN FUNCTIONS =================
+void countdownSideDisplay(char side, int seconds) {
+  countdownTarget = "SIDE_" + String(side);
+
+  for (int i = seconds; i >= 0; i--) {
+    currentCountdown = i;
+
+    showNumberOnSide(side, i);
+    publishVehicleStatus();
+
+    if (i > 0) {
+      waitOneSecondWithNetworkService();
+    }
+  }
+
+  currentCountdown = 0;
+  countdownTarget = "NONE";
+  publishVehicleStatus();
+}
+
+void showAllTrafficCountdown(int countdownTime) {
+  countdownTarget = "ALL_TRAFFIC_DISPLAYS";
+
+  for (int i = countdownTime; i >= 0; i--) {
+    currentCountdown = i;
+
+    showAllTrafficDisplays(i);
+    publishVehicleStatus();
+
+    unsigned long startTime = millis();
+
+    while (millis() - startTime < 1000) {
+      serviceNetworkDuringDelay();
+      allVehicleRedNoPublish();
+      delay(10);
+    }
+  }
+
+  currentCountdown = 0;
+  countdownTarget = "NONE";
+  clearTrafficDisplaysOnly();
+  publishVehicleStatus();
+}
+
+// ================= SIDE CONTROL =================
+char getNextSide(char side) {
+  if (side == 'A') return 'B';
+  else if (side == 'B') return 'C';
+  else if (side == 'C') return 'D';
+  else return 'A';
+}
+
+void moveToNextSide() {
+  currentSide = getNextSide(currentSide);
+
+  Serial.print("Next traffic side: ");
+  Serial.println(currentSide);
+
+  publishVehicleStatus();
+}
+
+// ================= BLINKING FUNCTIONS =================
+void blinkSideRed(char side, int blinkSeconds) {
+  Serial.print("Red blinking before green for side ");
+  Serial.println(side);
+
+  countdownTarget = "SIDE_" + String(side) + "_RED_BLINK";
+
+  for (int i = 0; i < blinkSeconds * 2; i++) {
+    serviceNetworkDuringDelay();
+
+    setAllOtherRed(side);
+
+    setSideLight(side, true, false, false);
+    currentCountdown = blinkSeconds - (i / 2);
+    publishVehicleStatus();
+    delay(250);
+
+    serviceNetworkDuringDelay();
+
+    setSideLight(side, false, false, false);
+    publishVehicleStatus();
+    delay(250);
+  }
+
+  currentCountdown = 0;
+  countdownTarget = "NONE";
+  publishVehicleStatus();
+}
+
+// Green phase with a single continuous countdown on this side's own display.
+//
+//  - While remaining time > blinkSeconds : green stays solid.
+//  - During the last blinkSeconds        : green BLINKS while the 7-segment
+//                                          keeps counting down on the SAME side,
+//                                          both happening at the same time.
+//
+// Only the active (green) side blinks. All other sides stay solid red.
+void greenCountdownWithBlink(char side, int totalGreen, int blinkSeconds) {
+  countdownTarget = "SIDE_" + String(side) + "_GREEN";
+
+  setAllOtherRed(side);
+  setSideLight(side, false, false, true);
+  publishVehicleStatus();
+
+  for (int i = totalGreen; i >= 0; i--) {
+    currentCountdown = i;
+    showNumberOnSide(side, i);
+
+    if (i == 0) {
+      systemState = "GREEN";
+      publishVehicleStatus();
+      break;
+    }
+
+    if (i <= blinkSeconds) {
+      // Last seconds: blink green AND show countdown simultaneously.
+      systemState = "GREEN_BLINK";
+
+      // Green ON for half a second (number stays on the display).
+      setAllOtherRed(side);
+      setSideLight(side, false, false, true);
+      showNumberOnSide(side, i);
+      publishVehicleStatus();
+      waitWithNetworkService(500);
+
+      // Green OFF for half a second (number still shown on the 7-segment).
+      setSideLight(side, false, false, false);
+      showNumberOnSide(side, i);
+      publishVehicleStatus();
+      waitWithNetworkService(500);
+    } else {
+      // Solid green for one full second.
+      systemState = "GREEN";
+
+      setAllOtherRed(side);
+      setSideLight(side, false, false, true);
+      publishVehicleStatus();
+      waitWithNetworkService(1000);
+    }
+  }
+
+  currentCountdown = 0;
+  countdownTarget = "NONE";
+  publishVehicleStatus();
+}
+
+// ================= TRAFFIC PHASE FUNCTION =================
+void runSidePhase(char side) {
+  Serial.print("Running side ");
+  Serial.println(side);
+
+  systemState = "DEFAULT_RUNNING";
+  countdownTarget = "SIDE_" + String(side);
+  publishVehicleStatus();
+
+  clearTrafficDisplaysOnly();
+
+  systemState = "ALL_RED_BUFFER";
+  currentCountdown = ALL_RED_TIME;
+  allVehicleRed();
+
+  holdAllRedIfButtonPressed();
+
+  delay(ALL_RED_TIME * 1000);
+
+  systemState = "RED_BLINK_BEFORE_GREEN";
+  publishVehicleStatus();
+
+  // Red blinks, then turns DIRECTLY to green.
+  // No solid red lights up between the blink and the green.
+  blinkSideRed(side, RED_BLINK_TIME);
+
+  systemState = "GREEN";
+  countdownTarget = "SIDE_" + String(side) + "_GREEN";
+
+  allLightsOff();
+  setAllOtherRed(side);
+  setSideLight(side, false, false, true);
+  publishVehicleStatus();
+
+  // Green solid while the 7-segment counts down.
+  // During the last GREEN_BLINK_TIME seconds the green light blinks while the
+  // countdown keeps running on the same side's display, both at the same time.
+  greenCountdownWithBlink(side, GREEN_TIME, GREEN_BLINK_TIME);
+
+  // If ESP32-CAM / Raspberry Pi detected a person during this side's green,
+  // request pedestrian mode. It runs after this side finishes safely.
+  if (personDetectedByCam) {
+    pedestrianRequest = true;
+  }
+
+  systemState = "YELLOW";
+  countdownTarget = "SIDE_" + String(side) + "_YELLOW";
+  currentCountdown = YELLOW_TIME;
+
+  clearTrafficDisplaysOnly();
+
+  setAllOtherRed(side);
+  setSideLight(side, false, true, false);
+  publishVehicleStatus();
+
+  for (int i = YELLOW_TIME; i >= 1; i--) {
+    currentCountdown = i;
+    publishVehicleStatus();
+    serviceNetworkDuringDelay();
+    delay(1000);
+  }
+
+  systemState = "ALL_RED_BUFFER";
+  countdownTarget = "ALL_RED";
+  currentCountdown = ALL_RED_TIME;
+
+  clearTrafficDisplaysOnly();
+  allVehicleRed();
+
+  holdAllRedIfButtonPressed();
+
+  delay(ALL_RED_TIME * 1000);
+
+  currentCountdown = 0;
+  countdownTarget = "NONE";
+
+  clearTrafficDisplaysOnly();
+  publishVehicleStatus();
+
+  Serial.print("Side ");
+  Serial.print(side);
+  Serial.println(" phase completed.");
+}
+
+// ================= PEDESTRIAN MODE =================
+void switchToPedestrianMode() {
+  Serial.println("Current traffic side completed.");
+  Serial.println("Switching to pedestrian mode.");
+
+  allVehicleRed();
+
+  pedestrianMode = true;
+  systemState = "PED_READY";
+  countdownTarget = "WAITING_RPI_PED_COUNTDOWN";
+  currentCountdown = requestedCrossingTime;
+  publishVehicleStatus();
+
+  // Raspberry Pi may still send countdown values to /ped_countdown.
+  // ESP32 will only update MQTT/currentCountdown.
+  // No physical pedestrian 7-segment display is used.
+  while (!pedestrianFinished) {
+    serviceNetworkDuringDelay();
+    allVehicleRedNoPublish();
+    clearTrafficDisplaysOnly();
+    delay(100);
+  }
+
+  clearAllDisplays();
+
+  pedestrianFinished = false;
+  pedestrianMode = false;
+  pedestrianRequest = false;
+
+  // Person detection has now been served
+  personDetectedByCam = false;
+
+  systemState = "DEFAULT_RUNNING";
+  countdownTarget = "NONE";
+  currentCountdown = 0;
+
+  publishVehicleStatus();
+
+  Serial.println("Pedestrian mode completed.");
+
+  // Move to next side.
+  // The next side will blink red normally before turning green.
+  moveToNextSide();
+
+  Serial.println("Returning to default traffic system.");
+}
+
+// ================= HTTP HANDLERS =================
+void handleRoot() {
+  String message = "ESP32 Traffic Controller Active\n";
+  message += "State: " + systemState + "\n";
+  message += "Current side: ";
+  message += currentSide;
+  message += "\n";
+  message += "IP Address: ";
+  message += WiFi.localIP().toString();
+  message += "\n";
+  message += "Pedestrian request: ";
+  message += pedestrianRequest ? "YES\n" : "NO\n";
+  message += "Pedestrian mode: ";
+  message += pedestrianMode ? "YES\n" : "NO\n";
+  message += "Button pressed: ";
+  message += raspberryPiButtonPressed ? "YES\n" : "NO\n";
+  message += "Person detected by CAM: ";
+  message += personDetectedByCam ? "YES\n" : "NO\n";
+  message += "Requested crossing time: " + String(requestedCrossingTime) + "\n";
+  message += "Requested pedestrian count: " + String(requestedPedestrianCount) + "\n";
+  message += "Countdown: " + String(currentCountdown) + "\n";
+  message += "Countdown target: " + countdownTarget + "\n";
+
+  server.send(200, "text/plain", message);
+}
+
+void handlePedRequest() {
+  pedestrianRequest = true;
+  pedestrianFinished = false;
+
+  if (server.hasArg("time")) {
+    requestedCrossingTime = server.arg("time").toInt();
+  }
+
+  if (server.hasArg("count")) {
+    requestedPedestrianCount = server.arg("count").toInt();
+  }
+
+  Serial.println("Pedestrian request received from Raspberry Pi.");
+  Serial.print("Current active side: ");
+  Serial.println(currentSide);
+  Serial.print("Requested crossing time: ");
+  Serial.println(requestedCrossingTime);
+  Serial.print("Pedestrian count: ");
+  Serial.println(requestedPedestrianCount);
+
+  publishVehicleStatus();
+
+  server.send(200, "text/plain", "PED_REQUEST_RECEIVED");
+}
+
+void handlePedDone() {
+  pedestrianFinished = true;
+
+  Serial.println("Pedestrian system finished signal received from Raspberry Pi.");
+
+  server.send(200, "text/plain", "PED_DONE_RECEIVED");
+}
+
+void handleButtonPress() {
+  raspberryPiButtonPressed = true;
+
+  systemState = "ALL_RED_HOLD";
+  countdownTarget = "BUTTON_HOLD";
+  currentCountdown = 0;
+
+  Serial.println("Raspberry Pi push button pressed. All traffic lights hold RED.");
+
+  allVehicleRed();
+  clearAllDisplays();
+
+  server.send(200, "text/plain", "BUTTON_PRESS_RECEIVED");
+}
+
+void handleButtonRelease() {
+  raspberryPiButtonPressed = false;
+
+  Serial.println("Raspberry Pi push button released. Traffic system resumes.");
+
+  publishVehicleStatus();
+
+  server.send(200, "text/plain", "BUTTON_RELEASE_RECEIVED");
+}
+
+void handlePersonDetected() {
+  personDetectedByCam = true;
+
+  // This tells the system to enter pedestrian mode
+  // after the current side finishes safely.
+  pedestrianRequest = true;
+  pedestrianFinished = false;
+
+  Serial.println("Person detected by ESP32-CAM / Raspberry Pi.");
+  Serial.println("Current side will finish its green, then pedestrian mode runs.");
+
+  publishVehicleStatus();
+
+  server.send(200, "text/plain", "PERSON_DETECTED_RECEIVED");
+}
+
+void handlePersonClear() {
+  personDetectedByCam = false;
+
+  Serial.println("Person detection cleared.");
+
+  publishVehicleStatus();
+
+  server.send(200, "text/plain", "PERSON_CLEAR_RECEIVED");
+}
+
+// This endpoint is kept for Raspberry Pi / Node-RED countdown status only.
+// It no longer displays countdown on any physical pedestrian 7-segment display.
+void handlePedCountdown() {
+  if (!server.hasArg("value")) {
+    server.send(400, "text/plain", "MISSING_VALUE");
+    return;
+  }
+
+  currentCountdown = server.arg("value").toInt();
+
+  if (currentCountdown < 0) {
+    currentCountdown = 0;
+  }
+
+  if (currentCountdown > 99) {
+    currentCountdown = 99;
+  }
+
+  pedestrianMode = true;
+  systemState = "PEDESTRIAN_CROSSING";
+  countdownTarget = "PEDESTRIAN_FROM_RPI";
+
+  // During pedestrian crossing, all vehicle lights remain red.
+  allVehicleRedNoPublish();
+
+  // No pedestrian 7-segment display.
+  // Keep all traffic 7-segment displays cleared.
+  clearTrafficDisplaysOnly();
+
+  publishVehicleStatus();
+
+  Serial.print("Pedestrian countdown received from Raspberry Pi: ");
+  Serial.println(currentCountdown);
+
+  server.send(200, "text/plain", "PED_COUNTDOWN_RECEIVED");
+}
+
+void handleStatus() {
+  String message = "";
+
+  message += "state=" + systemState + "\n";
+  message += "currentSide=" + String(currentSide) + "\n";
+  message += "ip=" + WiFi.localIP().toString() + "\n";
+  message += "pedestrianRequest=" + String(pedestrianRequest ? "1" : "0") + "\n";
+  message += "pedestrianMode=" + String(pedestrianMode ? "1" : "0") + "\n";
+  message += "buttonPressed=" + String(raspberryPiButtonPressed ? "1" : "0") + "\n";
+  message += "personDetected=" + String(personDetectedByCam ? "1" : "0") + "\n";
+  message += "requestedTime=" + String(requestedCrossingTime) + "\n";
+  message += "requestedCount=" + String(requestedPedestrianCount) + "\n";
+  message += "countdown=" + String(currentCountdown) + "\n";
+  message += "countdownTarget=" + countdownTarget + "\n";
+
+  server.send(200, "text/plain", message);
+}
+
+// ================= SETUP =================
+void setup() {
+  Serial.begin(115200);
+  delay(1000);
+
+  Serial.println();
+  Serial.println("ESP32 Traffic Controller Starting...");
+
+  setupTrafficPins();
+  setupDisplays();
+
+  allVehicleRedNoPublish();
+
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(ssid, password);
+  WiFi.setSleep(false);
+
+  Serial.print("Connecting to WiFi");
+
+  int retryCount = 0;
+
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(500);
+    Serial.print(".");
+    retryCount++;
+
+    if (retryCount > 60) {
+      Serial.println();
+      Serial.println("WiFi connection failed.");
+      Serial.println("Check SSID, password, hotspot 2.4GHz, and power supply.");
+      return;
+    }
+  }
+
+  Serial.println();
+  Serial.println("WiFi connected successfully.");
+
+  printNetworkInfo();
+
+  server.on("/", handleRoot);
+  server.on("/ped_request", handlePedRequest);
+  server.on("/ped_done", handlePedDone);
+  server.on("/status", handleStatus);
+  server.on("/button_press", handleButtonPress);
+  server.on("/button_release", handleButtonRelease);
+
+  // Raspberry Pi live pedestrian countdown endpoint
+  // No physical pedestrian 7-segment display is used.
+  server.on("/ped_countdown", handlePedCountdown);
+
+  // ESP32-CAM / Raspberry Pi person detection endpoint
+  server.on("/person_detected", handlePersonDetected);
+  server.on("/person_clear", handlePersonClear);
+
+  server.begin();
+
+  Serial.println("HTTP server started.");
+  Serial.print("Status page: http://");
+  Serial.print(WiFi.localIP());
+  Serial.println("/status");
+
+  mqttClient.setServer(mqtt_server, mqtt_port);
+  mqttClient.setBufferSize(2048);
+
+  reconnectMQTT();
+
+  publishVehicleStatus();
+}
+
+// ================= MAIN LOOP =================
+void loop() {
+  server.handleClient();
+
+  if (WiFi.status() != WL_CONNECTED) {
+    Serial.println("WiFi disconnected. Reconnecting...");
+    WiFi.reconnect();
+    delay(1000);
+    return;
+  }
+
+  if (!mqttClient.connected()) {
+    reconnectMQTT();
+  }
+
+  if (mqttClient.connected()) {
+    mqttClient.loop();
+  }
+
+  runSidePhase(currentSide);
+
+  if (pedestrianRequest) {
+    switchToPedestrianMode();
+  } else {
+    moveToNextSide();
+  }
+}
