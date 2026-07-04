@@ -1,0 +1,808 @@
+import RPi.GPIO as GPIO
+import time
+import cv2
+import threading
+import urllib.request
+import paho.mqtt.client as mqtt
+import json
+
+# ================= GPIO SETUP =================
+GPIO.setmode(GPIO.BCM)
+GPIO.setwarnings(False)
+
+# ================= ESP32-CAM STREAM URL =================
+# Change this IP based on ESP32-CAM Serial Monitor
+ESP32_CAM_STREAM_URL = "http://ESP32_IpAddress/stream"
+
+# ================= ESP32 TRAFFIC CONTROLLER IP =================
+# Change this IP based on ESP32 traffic controller Serial Monitor
+ESP32_TRAFFIC_IP = "ESP32NodeMCU_Ipaddress"
+
+PED_REQUEST_URL = "http://" + ESP32_TRAFFIC_IP + "/ped_request"
+PED_DONE_URL = "http://" + ESP32_TRAFFIC_IP + "/ped_done"
+STATUS_URL = "http://" + ESP32_TRAFFIC_IP + "/status"
+
+# Raspberry Pi sends live pedestrian countdown to ESP32
+PED_COUNTDOWN_URL = "http://" + ESP32_TRAFFIC_IP + "/ped_countdown"
+
+# Raspberry Pi push button signal to ESP32
+BUTTON_PRESS_URL = "http://" + ESP32_TRAFFIC_IP + "/button_press"
+BUTTON_RELEASE_URL = "http://" + ESP32_TRAFFIC_IP + "/button_release"
+
+# ================= MQTT SETUP =================
+# If Mosquitto and Node-RED run on this Raspberry Pi, use localhost
+MQTT_BROKER = "localhost"
+MQTT_PORT = 1883
+MQTT_TOPIC_PED = "intellisignal/pedestrian/status"
+
+mqtt_client = mqtt.Client(
+    callback_api_version=mqtt.CallbackAPIVersion.VERSION2,
+    client_id="RaspberryPiPedestrianController"
+)
+
+# ================= PEDESTRIAN TRAFFIC LIGHT =================
+PED_RED = 17
+PED_GREEN = 27
+
+# ================= SIREN / BUZZER =================
+BUZZER = 10
+
+# ================= CROSSING LINE PUSH BUTTON =================
+# GPIO22 ---- Button ---- GND
+# Not pressed = HIGH
+# Pressed = LOW
+CROSSING_BUTTON = 22
+
+# ================= TM1637 PEDESTRIAN SEVEN SEGMENT DISPLAY =================
+# TM1637 VCC -> 3.3V / 5V
+# TM1637 GND -> GND
+# TM1637 CLK -> GPIO23
+# TM1637 DIO -> GPIO24
+TM1637_CLK = 23
+TM1637_DIO = 24
+
+TM1637_DIGITS = [
+    0x3F,  # 0
+    0x06,  # 1
+    0x5B,  # 2
+    0x4F,  # 3
+    0x66,  # 4
+    0x6D,  # 5
+    0x7D,  # 6
+    0x07,  # 7
+    0x7F,  # 8
+    0x6F   # 9
+]
+
+# ================= AI / CAMERA GLOBAL VARIABLES =================
+camera_running = True
+camera_connected = False
+latest_frame = None
+frame_lock = threading.Lock()
+
+pedestrian_status = "RED"
+siren_status = "OFF"
+current_countdown = 0
+current_pedestrian_count = 0
+current_crossing_time = 0
+system_mode = "WAITING"
+
+last_button_signal = "RELEASED"
+
+hog = cv2.HOGDescriptor()
+hog.setSVMDetector(cv2.HOGDescriptor_getDefaultPeopleDetector())
+
+
+# ============================================================
+# TM1637 DISPLAY FUNCTIONS
+# ============================================================
+def tm1637_delay():
+    time.sleep(0.00001)
+
+
+def tm1637_start():
+    GPIO.output(TM1637_DIO, GPIO.HIGH)
+    GPIO.output(TM1637_CLK, GPIO.HIGH)
+    tm1637_delay()
+
+    GPIO.output(TM1637_DIO, GPIO.LOW)
+    tm1637_delay()
+
+    GPIO.output(TM1637_CLK, GPIO.LOW)
+
+
+def tm1637_stop():
+    GPIO.output(TM1637_CLK, GPIO.LOW)
+    GPIO.output(TM1637_DIO, GPIO.LOW)
+    tm1637_delay()
+
+    GPIO.output(TM1637_CLK, GPIO.HIGH)
+    tm1637_delay()
+
+    GPIO.output(TM1637_DIO, GPIO.HIGH)
+
+
+def tm1637_write_byte(data):
+    for _ in range(8):
+        GPIO.output(TM1637_CLK, GPIO.LOW)
+
+        if data & 0x01:
+            GPIO.output(TM1637_DIO, GPIO.HIGH)
+        else:
+            GPIO.output(TM1637_DIO, GPIO.LOW)
+
+        tm1637_delay()
+        GPIO.output(TM1637_CLK, GPIO.HIGH)
+        tm1637_delay()
+
+        data >>= 1
+
+    # ACK cycle, ignored
+    GPIO.output(TM1637_CLK, GPIO.LOW)
+    GPIO.output(TM1637_DIO, GPIO.HIGH)
+    tm1637_delay()
+
+    GPIO.output(TM1637_CLK, GPIO.HIGH)
+    tm1637_delay()
+
+    GPIO.output(TM1637_CLK, GPIO.LOW)
+
+
+def tm1637_set_brightness(level=7):
+    if level < 0:
+        level = 0
+
+    if level > 7:
+        level = 7
+
+    tm1637_start()
+    tm1637_write_byte(0x88 + level)
+    tm1637_stop()
+
+
+def tm1637_show_raw(data):
+    tm1637_start()
+    tm1637_write_byte(0x40)
+    tm1637_stop()
+
+    tm1637_start()
+    tm1637_write_byte(0xC0)
+
+    for value in data:
+        tm1637_write_byte(value)
+
+    tm1637_stop()
+
+    tm1637_set_brightness(7)
+
+
+def tm1637_clear():
+    tm1637_show_raw([0x00, 0x00, 0x00, 0x00])
+
+
+def tm1637_show_number(number):
+    if number < 0:
+        number = 0
+
+    if number > 99:
+        number = 99
+
+    tens = number // 10
+    ones = number % 10
+
+    # Display on first and second digit before ":"
+    # Example: 25 will display as 25:__
+    data = [
+        TM1637_DIGITS[tens],
+        TM1637_DIGITS[ones],
+        0x00,
+        0x00
+    ]
+
+    tm1637_show_raw(data)
+
+
+# ================= MQTT FUNCTIONS =================
+def setup_mqtt():
+    try:
+        mqtt_client.connect(MQTT_BROKER, MQTT_PORT, 60)
+        mqtt_client.loop_start()
+        print("Connected to MQTT broker.")
+    except Exception as e:
+        print("Failed to connect MQTT broker.")
+        print(e)
+
+
+def publish_pedestrian_status():
+    payload = {
+        "mode": system_mode,
+        "pedestrian": pedestrian_status,
+        "countdown": current_countdown,
+        "siren": siren_status,
+        "pedestrianCount": current_pedestrian_count,
+        "crossingTime": current_crossing_time,
+        "camera": "CONNECTED" if camera_connected else "DISCONNECTED"
+    }
+
+    try:
+        mqtt_client.publish(MQTT_TOPIC_PED, json.dumps(payload))
+        print("MQTT pedestrian status:", payload)
+    except Exception as e:
+        print("Failed to publish MQTT pedestrian status.")
+        print(e)
+
+
+# ================= HTTP COMMUNICATION =================
+def http_get(url, timeout=5):
+    try:
+        response = urllib.request.urlopen(url, timeout=timeout)
+        message = response.read().decode("utf-8")
+        return True, message
+    except Exception as e:
+        print("HTTP request failed:", url)
+        print(e)
+        return False, ""
+
+
+def send_pedestrian_request(crossing_time, pedestrian_count):
+    url = PED_REQUEST_URL + "?time=" + str(crossing_time) + "&count=" + str(pedestrian_count)
+
+    print("Sending pedestrian request to ESP32:")
+    print(url)
+
+    success, message = http_get(url)
+
+    if success:
+        print("ESP32 response:", message)
+    else:
+        print("Failed to send pedestrian request.")
+
+    return success
+
+
+def send_pedestrian_done():
+    print("Sending pedestrian done signal to ESP32.")
+
+    success, message = http_get(PED_DONE_URL)
+
+    if success:
+        print("ESP32 response:", message)
+    else:
+        print("Failed to send pedestrian done signal.")
+
+    return success
+
+
+def send_pedestrian_countdown(remaining_time):
+    """
+    Send live pedestrian countdown value to ESP32.
+    ESP32 can use this value to update TM1637 display and Node-RED MQTT status.
+    """
+    url = PED_COUNTDOWN_URL + "?value=" + str(remaining_time)
+
+    success, message = http_get(url, timeout=2)
+
+    if success:
+        print("Sent countdown to ESP32:", remaining_time)
+    else:
+        print("Failed to send countdown to ESP32:", remaining_time)
+
+    return success
+
+
+def send_button_press_to_esp32():
+    global last_button_signal
+
+    if last_button_signal != "PRESSED":
+        print("Sending button press signal to ESP32.")
+        http_get(BUTTON_PRESS_URL, timeout=2)
+        last_button_signal = "PRESSED"
+
+
+def send_button_release_to_esp32():
+    global last_button_signal
+
+    if last_button_signal != "RELEASED":
+        print("Sending button release signal to ESP32.")
+        http_get(BUTTON_RELEASE_URL, timeout=2)
+        last_button_signal = "RELEASED"
+
+
+def get_esp32_status():
+    success, message = http_get(STATUS_URL, timeout=3)
+
+    if success:
+        return message
+
+    return ""
+
+
+def wait_until_esp32_ped_ready():
+    global system_mode
+
+    print("Waiting for ESP32 to finish current traffic side...")
+    system_mode = "WAITING_ESP32"
+    publish_pedestrian_status()
+
+    while True:
+        status = get_esp32_status()
+
+        print("ESP32 status:")
+        print(status)
+
+        if "state=PED_READY" in status:
+            print("ESP32 is ready for pedestrian crossing.")
+            return True
+
+        time.sleep(1)
+
+
+# ================= GPIO FUNCTIONS =================
+def setup_pins():
+    GPIO.setup(PED_RED, GPIO.OUT)
+    GPIO.setup(PED_GREEN, GPIO.OUT)
+    GPIO.setup(BUZZER, GPIO.OUT)
+
+    GPIO.setup(CROSSING_BUTTON, GPIO.IN, pull_up_down=GPIO.PUD_UP)
+
+    GPIO.setup(TM1637_CLK, GPIO.OUT)
+    GPIO.setup(TM1637_DIO, GPIO.OUT)
+
+    GPIO.output(TM1637_CLK, GPIO.HIGH)
+    GPIO.output(TM1637_DIO, GPIO.HIGH)
+
+    all_off()
+    tm1637_clear()
+
+
+def all_off():
+    GPIO.output(PED_RED, GPIO.LOW)
+    GPIO.output(PED_GREEN, GPIO.LOW)
+    GPIO.output(BUZZER, GPIO.LOW)
+
+
+def set_ped_light(red=False, green=False):
+    global pedestrian_status
+
+    GPIO.output(PED_RED, GPIO.HIGH if red else GPIO.LOW)
+    GPIO.output(PED_GREEN, GPIO.HIGH if green else GPIO.LOW)
+
+    if red:
+        pedestrian_status = "RED"
+    elif green:
+        pedestrian_status = "GREEN"
+    else:
+        pedestrian_status = "OFF"
+
+    publish_pedestrian_status()
+
+
+def set_siren(on=False):
+    global siren_status
+
+    GPIO.output(BUZZER, GPIO.HIGH if on else GPIO.LOW)
+    siren_status = "ON" if on else "OFF"
+
+    publish_pedestrian_status()
+
+
+def pedestrian_default_state():
+    global system_mode, current_countdown
+
+    system_mode = "WAITING"
+    current_countdown = 0
+
+    set_ped_light(red=True, green=False)
+    set_siren(False)
+
+    tm1637_clear()
+    send_pedestrian_countdown(0)
+    publish_pedestrian_status()
+
+
+# ================= COUNTDOWN FUNCTIONS =================
+def display_two_digit_number(number, duration=1.0):
+    """
+    Physical pedestrian seven-segment countdown display.
+    """
+    tm1637_show_number(number)
+    time.sleep(duration)
+
+
+def countdown_display(seconds):
+    global current_countdown, system_mode
+
+    system_mode = "PEDESTRIAN_CROSSING"
+
+    for remaining_time in range(seconds, -1, -1):
+        current_countdown = remaining_time
+
+        # Display countdown on pedestrian seven-segment display
+        tm1637_show_number(remaining_time)
+
+        # Send countdown to Node-RED through MQTT
+        publish_pedestrian_status()
+
+        # Send countdown to ESP32 through HTTP
+        send_pedestrian_countdown(remaining_time)
+
+        print("Pedestrian countdown:", remaining_time)
+
+        if remaining_time <= 3 and remaining_time > 0:
+            # Last 3 seconds: pedestrian green blinking + faster siren
+            for _ in range(2):
+                set_ped_light(red=False, green=True)
+                set_siren(True)
+                display_two_digit_number(remaining_time, duration=0.25)
+
+                set_ped_light(red=False, green=False)
+                set_siren(False)
+                display_two_digit_number(remaining_time, duration=0.25)
+        else:
+            set_ped_light(red=False, green=True)
+
+            set_siren(True)
+            display_two_digit_number(remaining_time, duration=0.2)
+
+            set_siren(False)
+            display_two_digit_number(remaining_time, duration=0.8)
+
+    current_countdown = 0
+    tm1637_clear()
+    send_pedestrian_countdown(0)
+    publish_pedestrian_status()
+
+
+# ================= ESP32-CAM CONNECTION TEST =================
+def test_esp32cam_connection():
+    print("Testing ESP32-CAM stream connection...")
+    print("URL:", ESP32_CAM_STREAM_URL)
+
+    cap = cv2.VideoCapture(ESP32_CAM_STREAM_URL)
+
+    if not cap.isOpened():
+        print("ESP32-CAM stream test failed.")
+        print("Check:")
+        print("1. ESP32-CAM IP address")
+        print("2. Raspberry Pi and ESP32-CAM are on the same WiFi")
+        print("3. Browser can open http://ESP32_IP:81/stream")
+        return False
+
+    ret, frame = cap.read()
+    cap.release()
+
+    if not ret or frame is None:
+        print("ESP32-CAM opened but no frame received.")
+        return False
+
+    print("ESP32-CAM stream test successful.")
+    return True
+
+
+# ================= CAMERA STREAM FUNCTION =================
+def camera_stream_reader():
+    global camera_running, camera_connected, latest_frame
+
+    while camera_running:
+        print("Connecting to ESP32-CAM stream...")
+        print("Using stream URL:", ESP32_CAM_STREAM_URL)
+
+        cap = cv2.VideoCapture(ESP32_CAM_STREAM_URL)
+
+        if not cap.isOpened():
+            camera_connected = False
+            publish_pedestrian_status()
+            print("Failed to connect to ESP32-CAM stream. Retrying in 3 seconds...")
+            time.sleep(3)
+            continue
+
+        camera_connected = True
+        publish_pedestrian_status()
+        print("ESP32-CAM stream connected.")
+
+        while camera_running:
+            ret, frame = cap.read()
+
+            if not ret or frame is None:
+                camera_connected = False
+                publish_pedestrian_status()
+                print("Frame not received from ESP32-CAM. Reconnecting...")
+                break
+
+            with frame_lock:
+                latest_frame = frame.copy()
+
+            time.sleep(0.03)
+
+        cap.release()
+        time.sleep(1)
+
+
+# ================= AI PEDESTRIAN DETECTION =================
+def detect_pedestrian_count(frame):
+    if frame is None:
+        return 0, None
+
+    frame = cv2.resize(frame, (320, 240))
+
+    boxes, weights = hog.detectMultiScale(
+        frame,
+        winStride=(8, 8),
+        padding=(8, 8),
+        scale=1.05
+    )
+
+    pedestrian_count = len(boxes)
+
+    for (x, y, w, h) in boxes:
+        cv2.rectangle(frame, (x, y), (x + w, y + h), (0, 255, 0), 2)
+
+    cv2.putText(
+        frame,
+        "Pedestrians: " + str(pedestrian_count),
+        (10, 25),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.7,
+        (0, 255, 0),
+        2
+    )
+
+    return pedestrian_count, frame
+
+
+def get_current_pedestrian_count():
+    with frame_lock:
+        if latest_frame is not None:
+            frame_copy = latest_frame.copy()
+        else:
+            frame_copy = None
+
+    count, display_frame = detect_pedestrian_count(frame_copy)
+
+    if display_frame is not None:
+        cv2.imshow("ESP32-CAM Pedestrian Detection", display_frame)
+        cv2.waitKey(1)
+
+    return count
+
+
+def wait_for_continuous_detection(required_time=3):
+    global system_mode
+
+    print("Waiting for pedestrian continuous detection...")
+    system_mode = "DETECTING"
+    publish_pedestrian_status()
+
+    continuous_start = None
+
+    while True:
+        current_count = get_current_pedestrian_count()
+
+        if current_count > 0:
+            if continuous_start is None:
+                continuous_start = time.time()
+
+            duration = time.time() - continuous_start
+            print("Pedestrian detected for:", round(duration, 1), "seconds")
+
+            if duration >= required_time:
+                print("Pedestrian confirmed after", required_time, "seconds.")
+                return True
+        else:
+            print("No pedestrian detected. Timer reset.")
+            continuous_start = None
+
+        time.sleep(0.5)
+
+
+def estimate_pedestrian_count(sample_time=3):
+    global current_pedestrian_count, system_mode
+
+    print("Estimating pedestrian count...")
+    system_mode = "COUNTING"
+    publish_pedestrian_status()
+
+    max_count = 0
+    start_time = time.time()
+
+    while time.time() - start_time < sample_time:
+        current_count = get_current_pedestrian_count()
+
+        if current_count > max_count:
+            max_count = current_count
+
+        current_pedestrian_count = max_count
+        publish_pedestrian_status()
+
+        print("Detected count:", current_count, "| Max:", max_count)
+
+        time.sleep(0.3)
+
+    print("Final estimated pedestrian count:", max_count)
+    return max_count
+
+
+def calculate_crossing_time(pedestrian_count):
+    if pedestrian_count <= 0:
+        return 0
+
+    crossing_time = 10 + pedestrian_count * 5
+
+    if crossing_time > 60:
+        crossing_time = 60
+
+    return crossing_time
+
+
+# ================= PEDESTRIAN BLINKING FUNCTIONS =================
+def blink_pedestrian_red_before_green(blink_seconds=3):
+    print("Pedestrian red blinking before green.")
+
+    for _ in range(blink_seconds * 2):
+        set_ped_light(red=True, green=False)
+        time.sleep(0.25)
+
+        set_ped_light(red=False, green=False)
+        time.sleep(0.25)
+
+
+# ================= CROSSING LINE SAFETY CHECK =================
+def crossing_line_check():
+    global system_mode, current_countdown
+
+    print("Checking crossing line condition...")
+
+    system_mode = "CROSSING_LINE_CHECK"
+    current_countdown = 0
+    publish_pedestrian_status()
+
+    set_ped_light(red=True, green=False)
+    tm1637_clear()
+
+    while GPIO.input(CROSSING_BUTTON) == GPIO.LOW:
+        system_mode = "HOLD_ALL_RED"
+        current_countdown = 0
+
+        print("Pedestrian still on crossing line! Holding all vehicle traffic lights RED.")
+
+        send_button_press_to_esp32()
+        send_pedestrian_countdown(0)
+
+        set_ped_light(red=True, green=False)
+        set_siren(True)
+
+        tm1637_show_number(0)
+        publish_pedestrian_status()
+
+        time.sleep(0.5)
+
+    send_button_release_to_esp32()
+
+    set_siren(False)
+    tm1637_clear()
+    send_pedestrian_countdown(0)
+    publish_pedestrian_status()
+
+    print("Crossing line clear. System can return to default traffic flow.")
+
+
+# ================= PEDESTRIAN SEQUENCE =================
+def pedestrian_sequence(crossing_time, pedestrian_count):
+    global current_crossing_time, current_pedestrian_count, system_mode
+
+    current_crossing_time = crossing_time
+    current_pedestrian_count = pedestrian_count
+    system_mode = "PEDESTRIAN_READY"
+    publish_pedestrian_status()
+
+    print("Starting pedestrian traffic system.")
+    print("Pedestrian count:", pedestrian_count)
+    print("Crossing time:", crossing_time, "seconds")
+
+    set_ped_light(red=True, green=False)
+
+    tm1637_show_number(crossing_time)
+    send_pedestrian_countdown(crossing_time)
+
+    blink_pedestrian_red_before_green(blink_seconds=3)
+
+    set_ped_light(red=False, green=True)
+
+    countdown_display(crossing_time)
+
+    set_ped_light(red=True, green=False)
+
+    tm1637_clear()
+    send_pedestrian_countdown(0)
+
+    print("Pedestrian crossing time ended.")
+
+    crossing_line_check()
+
+    print("Pedestrian traffic system completed.")
+
+
+# ================= MAIN PROGRAM =================
+def main():
+    global camera_running, current_pedestrian_count, current_crossing_time, system_mode
+
+    setup_pins()
+    setup_mqtt()
+    pedestrian_default_state()
+
+    test_esp32cam_connection()
+
+    camera_thread = threading.Thread(target=camera_stream_reader)
+    camera_thread.daemon = True
+    camera_thread.start()
+
+    print("Raspberry Pi pedestrian controller active with Node-RED MQTT monitoring.")
+    print("Pedestrian countdown will also be sent to ESP32.")
+    print("ESP32-CAM stream will be used for pedestrian detection.")
+    print("Local TM1637 pedestrian seven-segment display enabled.")
+    print("TM1637 display pins: CLK = GPIO23, DIO = GPIO24.")
+
+    try:
+        while True:
+            pedestrian_default_state()
+
+            wait_for_continuous_detection(required_time=3)
+
+            pedestrian_count = estimate_pedestrian_count(sample_time=3)
+
+            if pedestrian_count <= 0:
+                print("No pedestrian found during final estimation. Restart detection.")
+                continue
+
+            crossing_time = calculate_crossing_time(pedestrian_count)
+
+            current_pedestrian_count = pedestrian_count
+            current_crossing_time = crossing_time
+            publish_pedestrian_status()
+
+            request_sent = send_pedestrian_request(crossing_time, pedestrian_count)
+
+            if not request_sent:
+                print("Cannot contact ESP32 traffic controller. Restart detection.")
+                time.sleep(2)
+                continue
+
+            wait_until_esp32_ped_ready()
+
+            pedestrian_sequence(crossing_time, pedestrian_count)
+
+            send_pedestrian_done()
+
+            system_mode = "COOLDOWN"
+            current_countdown = 0
+
+            tm1637_clear()
+            send_pedestrian_countdown(0)
+            publish_pedestrian_status()
+
+            print("Cooldown before next detection.")
+            time.sleep(5)
+
+    except KeyboardInterrupt:
+        print("\nProgram stopped by user.")
+
+    finally:
+        camera_running = False
+
+        send_pedestrian_countdown(0)
+        send_button_release_to_esp32()
+
+        tm1637_clear()
+        all_off()
+
+        GPIO.cleanup()
+        cv2.destroyAllWindows()
+
+        mqtt_client.loop_stop()
+        mqtt_client.disconnect()
+
+        print("GPIO, TM1637, and MQTT cleaned up safely.")
+
+
+if __name__ == "__main__":
+    main()
